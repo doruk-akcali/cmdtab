@@ -589,6 +589,10 @@ static struct packagedapp *FindPackagedApp(string *path)
 	return null;
 }
 
+static void SmoothForget(string *path);
+#define PACKAGED_TIMER_ID 3
+#define PACKAGED_SCAN_MS  3000 // Re-scan for packaged apps this often (cheap: unpackaged windows stop at their AUMID check)
+
 static void CachePackagedApp(handle hwnd)
 {
 	// GetPackagedAppInfo calls into the shell over COM, which fails inside the
@@ -611,6 +615,7 @@ static void CachePackagedApp(handle hwnd)
 		app->path = path;
 		app->name = name;
 		app->icon = icon;
+		SmoothForget(&path); // An icon drawn before this (the bare exe's) mustn't stay cached for the app (Doruk, 2026-12-01)
 	}
 }
 
@@ -1329,6 +1334,9 @@ static int RunCmdTab(handle instance, u16 *args)
 	InitWindowActivationTracking();
 	InitKeyboardHook();
 	CachePackagedApps(); // Resolve packaged apps' names and icons now, see CachePackagedApp
+	// ...and keep looking: a packaged app that opens without coming to the front (e.g. WhatsApp
+	// started minimized at login) fires neither activation event (Doruk, 2026-12-01)
+	SetTimer(Switcher, PACKAGED_TIMER_ID, PACKAGED_SCAN_MS, null);
 
 	// Run message loop
 	// All of this thread's windows (the preview panel gets mouse input too); WM_DESTROY of the switcher ends it
@@ -2084,6 +2092,13 @@ static void SmoothFree(struct smoothicon *s)
 {
 	for (int i = 0; i < s->levels; i++) free(s->pix[i]);
 	memset(s, 0, sizeof *s);
+}
+
+static void SmoothForget(string *path) // Drop a cached icon, so it is read again from the app's current icon
+{
+	for (int i = 0; i < SmoothCount; i++) {
+		if (StringsAreEqual(path, &SmoothIcons[i].path)) SmoothFree(&SmoothIcons[i]);
+	}
 }
 
 // Reads an icon's pixels as premultiplied BGRA (square), cropping the empty padding around a small image
@@ -3980,6 +3995,7 @@ static LRESULT CALLBACK SwitcherWindowProcedure(HWND hwnd, UINT message, WPARAM 
 		case WM_TIMER:
 			if (wparam == DOCK_TIMER_ID) return OnSwitcherTimer();
 			if (wparam == PREVIEW_TIMER_ID) { PreviewTick(); return 0; }
+			if (wparam == PACKAGED_TIMER_ID) { CachePackagedApps(); return 0; }
 			return DefWindowProcW(hwnd, message, wparam, lparam);
 		case WM_SLIDE_DONE:
 			return OnSlideDone((u32)wparam);
