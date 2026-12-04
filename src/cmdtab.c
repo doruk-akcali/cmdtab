@@ -954,6 +954,19 @@ static u32         DockMoveStart;   // timeGetTime() when the current glide bega
 static u32         DockPopStart;    // timeGetTime() when the pop-in began
 #define WM_SLIDE_DONE (WM_APP + 1)
 #define SLIDE_MS 230
+
+// Opening the switcher (listing apps, capturing the glass) takes 50+ ms, more
+// when an icon loads for the first time or the CPU is throttled. Done inside
+// the keyboard hook, it could pass Windows' hook time limit, and Windows then
+// handed Alt-Tab to its own switcher. The hook now only claims the key and
+// posts this; keys that arrive before it's handled are remembered (Doruk, 2026-12-04).
+#define WM_OPEN_SWITCHER (WM_APP + 2)
+static bool PendingOpen;       // Hotkey claimed, switcher not opened yet
+static bool PendingForWindows; // The hotkey was the windows one (Alt-`), not the apps one
+static bool PendingShift;      // Shift was held with the first press
+static bool PendingRepeat;     // The first press was an auto-repeat
+static i32  PendingSteps;      // Later presses before opening: +1 next, -1 previous (Shift)
+static bool PendingRelease;    // The mod key went up before opening: switch straight away
 static handle      SlideOverlay;    // Layered, click-through window that shows the snapshot while it slides
 static handle      SlideFromWindow; // Window that was in front when Alt-Tab began
 static RECT        SlideRect;       // Its on-screen bounds
@@ -1326,6 +1339,16 @@ static int RunCmdTab(handle instance, u16 *args)
 
 	// Initialize runtime-dependent settings, for example dependent on user's current kbd layout
 	InitConfig();
+
+	// The keyboard hook must answer within Windows' time limit even on battery: run above normal
+	// priority and opt out of power throttling (EcoQoS), which slows background processes (Doruk, 2026-12-04)
+	SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+	PROCESS_POWER_THROTTLING_STATE throttling = {
+		.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+		.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+		.StateMask = 0, // Never throttle
+	};
+	SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof throttling);
 
 	//
 	i32 _ = CoInitialize(null);
@@ -3399,6 +3422,60 @@ static bool SetKey(u32 key, bool down)
 	return wasdown && down; // Return true if this was a key repeat
 }
 
+// The first Alt-Tab / Alt-Tilde, claimed by the keyboard hook and posted here (WM_OPEN_SWITCHER)
+static void OpenSwitcher(void)
+{
+	if (!PendingOpen) return;
+	bool forWindows = PendingForWindows;
+	bool shiftHeld = PendingShift;
+	bool keyRepeat = PendingRepeat;
+
+	UpdateApps();
+	if (AppsCount <= 0) {
+		Log(L"no apps\n");
+		PendingOpen = false;
+		return;
+	}
+	SelectFirstApp(); // Initialize selection
+	if (forWindows) {
+		KeepSelectedWindow = true; // Walking windows: the bot window is a valid stop
+		SelectNextWindow(shiftHeld, !keyRepeat || !Config.wrapbump);
+	} else {
+		SlideDiscard(); // A slide still running from the last switch ends here
+		KeepSelectedWindow = false;
+		if (*SelectedWindow == GetCoreWindow(GetForegroundWindow())) { // Don't select next when on blank desktop
+			if (!Config.fastSwitchingForApps) {
+				SlideCapture(GetForegroundWindow());
+			}
+			SelectNextApp(shiftHeld, !keyRepeat || !Config.wrapbump);
+		}
+	}
+
+	// From here the hook handles keys itself (SelectedWindow is set); catch up on what came meanwhile
+	PendingOpen = false;
+	for (i32 steps = PendingSteps; steps != 0; steps += steps > 0 ? -1 : 1) {
+		if (forWindows) SelectNextWindow(steps < 0, true);
+		else SelectNextApp(steps < 0, true);
+	}
+	PendingSteps = 0;
+
+	if (PendingRelease) { // Quick Alt-Tab, already let go: switch without showing the switcher
+		PendingRelease = false;
+		SendModKeysUp();
+		SlideBegin(*SelectedWindow);
+		ShowSelectedWindow();
+		HideSwitcher();
+		return;
+	}
+	if (forWindows ? Config.fastSwitchingForWindows : Config.fastSwitchingForApps) {
+		ShowSelectedWindow();
+	}
+	if (forWindows ? Config.showSwitcherForWindows : Config.showSwitcherForApps) {
+		ResizeSwitcher(); // Since we have called UpdateApps() above
+		ShowSwitcher();
+	}
+}
+
 static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lparam)
 {
 	if (code < 0) { // "If code is less than zero, the hook procedure must pass the message to..." blah blah blah read the docs
@@ -3419,8 +3496,25 @@ static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lp
 		goto passMessage;
 	}
 
+	// Hotkey claimed, switcher still opening (see WM_OPEN_SWITCHER): remember
+	// more presses and the release, so nothing reaches Windows' own Alt-Tab
+	if (PendingOpen) {
+		bool modUp = (keyCode == Config.hotkeyForApps.mod || keyCode == Config.hotkeyForWindows.mod) && !keyDown;
+		bool hotkeyDown = (keyCode == Config.hotkeyForApps.key || keyCode == Config.hotkeyForWindows.key) && keyDown;
+		if (modUp) {
+			PendingRelease = true;
+			goto consumeMessage;
+		}
+		if (hotkeyDown) {
+			SetKey(keyCode, keyDown);
+			bool shiftHeld = IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT) || IsKeyDown(VK_SHIFT);
+			PendingSteps += shiftHeld ? -1 : 1;
+			goto consumeMessage;
+		}
+	}
+
 	// (SelectedWindow == null) means Switcher is not active/visible
-	if (!SelectedWindow) {
+	if (!SelectedWindow && !PendingOpen) {
 
 		bool keyRepeat = SetKey(keyCode, keyDown); // Manually track key repeat
 		bool shiftHeld = IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT) || IsKeyDown(VK_SHIFT);
@@ -3434,58 +3528,24 @@ static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lp
 			IsKeyDown(Config.hotkeyForApps.mod) &&
 			Config.hotkeyForApps.enabled;
 
-		// First Alt-Tab
-		if (hotkeyForApps) {
-			UpdateApps();
-			if (AppsCount <= 0) {
-				Log(L"no apps\n");
-				goto passMessage;
-			}
-			SelectFirstApp(); // Initialize selection
-			SlideDiscard(); // A slide still running from the last switch ends here
-			KeepSelectedWindow = false;
-			if (*SelectedWindow == GetCoreWindow(GetForegroundWindow())) { // Don't select next when on blank desktop
-				if (!Config.fastSwitchingForApps) {
-					SlideCapture(GetForegroundWindow());
-				}
-				SelectNextApp(shiftHeld, !keyRepeat || !Config.wrapbump);
-			}
-			if (Config.fastSwitchingForApps) {
-				ShowSelectedWindow();
-			}
-			if (Config.showSwitcherForApps) {
-				ResizeSwitcher(); // Since we have called UpdateApp() above
-				ShowSwitcher();
-			}
-			goto consumeMessage;
-		}
-
 		bool hotkeyForWindows =
 			keyCode == Config.hotkeyForWindows.key && keyDown &&
 			IsKeyDown(Config.hotkeyForWindows.mod) &&
 			Config.hotkeyForWindows.enabled;
 
-		// First Alt-Tilde/Backquote
-		if (hotkeyForWindows) {
-			UpdateApps();
-			if (AppsCount <= 0) {
-				Log(L"no apps\n");
-				goto passMessage;
-			}
-			SelectFirstApp(); // Initialize selection
-			KeepSelectedWindow = true; // Walking windows: the bot window is a valid stop
-			SelectNextWindow(shiftHeld, !keyRepeat || !Config.wrapbump);
-			if (Config.fastSwitchingForWindows) {
-				ShowSelectedWindow();
-			}
-			if (Config.showSwitcherForWindows) {
-				ResizeSwitcher(); // Since we have called UpdateApp() above
-				ShowSwitcher();
-			}
+		// First Alt-Tab or Alt-Tilde/Backquote: claim it now, open in OpenSwitcher
+		if (hotkeyForApps || hotkeyForWindows) {
+			PendingOpen = true;
+			PendingForWindows = !hotkeyForApps;
+			PendingShift = shiftHeld;
+			PendingRepeat = keyRepeat;
+			PendingSteps = 0;
+			PendingRelease = false;
+			PostMessageW(Switcher, WM_OPEN_SWITCHER, 0, 0);
 			goto consumeMessage;
 		}
 
-	} else { // (SelectedWindow != null) means switcher is active/visible
+	} else if (SelectedWindow) { // (SelectedWindow != null) means switcher is active/visible
 
 		bool mod1Up = keyCode == Config.hotkeyForApps.mod && !keyDown;
 		bool mod2Up = keyCode == Config.hotkeyForWindows.mod && !keyDown;
@@ -3999,6 +4059,9 @@ static LRESULT CALLBACK SwitcherWindowProcedure(HWND hwnd, UINT message, WPARAM 
 			return DefWindowProcW(hwnd, message, wparam, lparam);
 		case WM_SLIDE_DONE:
 			return OnSlideDone((u32)wparam);
+		case WM_OPEN_SWITCHER:
+			OpenSwitcher();
+			return 0;
 		case WM_ACTIVATEAPP:
 			return OnSwitcherFocusChange(wparam != WA_INACTIVE);
 		case WM_MOUSEMOVE:
