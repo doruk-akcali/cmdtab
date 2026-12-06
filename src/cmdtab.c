@@ -955,18 +955,23 @@ static u32         DockPopStart;    // timeGetTime() when the pop-in began
 #define WM_SLIDE_DONE (WM_APP + 1)
 #define SLIDE_MS 230
 
-// Opening the switcher (listing apps, capturing the glass) takes 50+ ms, more
-// when an icon loads for the first time or the CPU is throttled. Done inside
-// the keyboard hook, it could pass Windows' hook time limit, and Windows then
-// handed Alt-Tab to its own switcher. The hook now only claims the key and
-// posts this; keys that arrive before it's handled are remembered (Doruk, 2026-12-04).
-#define WM_OPEN_SWITCHER (WM_APP + 2)
-static bool PendingOpen;       // Hotkey claimed, switcher not opened yet
-static bool PendingForWindows; // The hotkey was the windows one (Alt-`), not the apps one
-static bool PendingShift;      // Shift was held with the first press
-static bool PendingRepeat;     // The first press was an auto-repeat
-static i32  PendingSteps;      // Later presses before opening: +1 next, -1 previous (Shift)
-static bool PendingRelease;    // The mod key went up before opening: switch straight away
+// The keyboard hook runs on its own thread, which only decides whether a key
+// is cmdtab's and posts it (WM_HOOK_KEY) to the main thread, which does the
+// work. Windows only waits a short time for a hook; while the main thread was
+// busy (opening the switcher, capturing the glass, more so with a game on the
+// GPU) keys waited, and late ones went to Windows' own Alt-Tab (Doruk, 2026-12-04/06).
+#define WM_HOOK_KEY (WM_APP + 2)
+#define HOOK_UP       0x010000 // wparam: vk in the low 16 bits, plus these flags
+#define HOOK_INJECTED 0x020000
+#define HOOK_ACTIVATE 0x040000 // The hook claimed this as the first Alt-Tab / Alt-Tilde
+#define HOOK_WINDOWS  0x080000 // ...the windows hotkey (Alt-Tilde), not the apps one
+#define HOOK_SHIFT    0x100000 // ...with Shift held
+#define HOOK_REPEAT   0x200000 // ...as an auto-repeat
+static volatile LONG OpenGen;   // Hook thread: bumped on each activation; lparam of HOOK_ACTIVATE
+static volatile LONG ClosedGen; // Set to the activation that has closed; open while OpenGen != ClosedGen
+static LONG          CurrentGen;   // Main thread: the activation the switcher is showing
+static DWORD         HookThreadId;
+static u8            HookKeys[256 / 8]; // Hook thread's own key-repeat tracking
 static handle      SlideOverlay;    // Layered, click-through window that shows the snapshot while it slides
 static handle      SlideFromWindow; // Window that was in front when Alt-Tab began
 static RECT        SlideRect;       // Its on-screen bounds
@@ -1083,10 +1088,20 @@ static void InitWindowActivationTracking(void)
 	HistoryHooks[1] = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, null, EventHookProcedure, 0, 0, WINEVENT_OUTOFCONTEXT);
 }
 
+static DWORD WINAPI HookThreadProcedure(LPVOID unused)
+{
+	(void)unused;
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL); // Answer Windows at once, even under load
+	KeyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHookProcedure, null, 0);
+	for (MSG msg; GetMessageW(&msg, null, 0, 0) > 0;) DispatchMessageW(&msg);
+	UnhookWindowsHookEx(KeyboardHook);
+	return 0;
+}
+
 static void InitKeyboardHook(void)
 {
-	// Install keyboard hook
-	KeyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardHookProcedure, null, 0);
+	// Install keyboard hook, on its own thread (see WM_HOOK_KEY)
+	CloseHandle(CreateThread(null, 0, HookThreadProcedure, null, 0, &HookThreadId));
 }
 
 //================
@@ -1366,7 +1381,7 @@ static int RunCmdTab(handle instance, u16 *args)
 	for (MSG msg; GetMessageW(&msg, null, 0, 0) > 0;) DispatchMessageW(&msg); // Not handling -1 errors. Whatever
 
 	// Uninstall keyboard & event hooks
-	UnhookWindowsHookEx(KeyboardHook);
+	PostThreadMessageW(HookThreadId, WM_QUIT, 0, 0); // The hook thread unhooks and ends
 	UnhookWinEvent(HistoryHooks[1]);
 	UnhookWinEvent(HistoryHooks[0]);
 
@@ -3384,6 +3399,7 @@ static void HideSwitcher(void)
 	SelectedWindow = null;
 	MouseApp = null;
 	KeepSelectedWindow = false;
+	InterlockedExchange(&ClosedGen, CurrentGen); // Keys go back to apps (unless a newer Alt-Tab is on its way)
 }
 
 //static void CloseWindows(handle hwnd) // Alternative to TerminateWindowProcess
@@ -3422,18 +3438,14 @@ static bool SetKey(u32 key, bool down)
 	return wasdown && down; // Return true if this was a key repeat
 }
 
-// The first Alt-Tab / Alt-Tilde, claimed by the keyboard hook and posted here (WM_OPEN_SWITCHER)
-static void OpenSwitcher(void)
+// The first Alt-Tab / Alt-Tilde, claimed by the hook thread (HOOK_ACTIVATE)
+static void OpenSwitcher(bool forWindows, bool shiftHeld, bool keyRepeat, LONG gen)
 {
-	if (!PendingOpen) return;
-	bool forWindows = PendingForWindows;
-	bool shiftHeld = PendingShift;
-	bool keyRepeat = PendingRepeat;
-
+	CurrentGen = gen;
 	UpdateApps();
 	if (AppsCount <= 0) {
 		Log(L"no apps\n");
-		PendingOpen = false;
+		if (OpenGen == gen) InterlockedExchange(&ClosedGen, gen); // Nothing to show: keys go back to apps
 		return;
 	}
 	SelectFirstApp(); // Initialize selection
@@ -3450,102 +3462,70 @@ static void OpenSwitcher(void)
 			SelectNextApp(shiftHeld, !keyRepeat || !Config.wrapbump);
 		}
 	}
-
-	// From here the hook handles keys itself (SelectedWindow is set); catch up on what came meanwhile
-	PendingOpen = false;
-	for (i32 steps = PendingSteps; steps != 0; steps += steps > 0 ? -1 : 1) {
-		if (forWindows) SelectNextWindow(steps < 0, true);
-		else SelectNextApp(steps < 0, true);
-	}
-	PendingSteps = 0;
-
-	if (PendingRelease) { // Quick Alt-Tab, already let go: switch without showing the switcher
-		PendingRelease = false;
-		SendModKeysUp();
-		SlideBegin(*SelectedWindow);
-		ShowSelectedWindow();
-		HideSwitcher();
-		return;
-	}
+	bool released = ClosedGen == gen; // Quick Alt-Tab, already let go: the queued keyup switches, no need to show
 	if (forWindows ? Config.fastSwitchingForWindows : Config.fastSwitchingForApps) {
 		ShowSelectedWindow();
 	}
-	if (forWindows ? Config.showSwitcherForWindows : Config.showSwitcherForApps) {
+	if (!released && (forWindows ? Config.showSwitcherForWindows : Config.showSwitcherForApps)) {
 		ResizeSwitcher(); // Since we have called UpdateApps() above
 		ShowSwitcher();
 	}
 }
 
+// Hook thread: decide at once whether the key is cmdtab's, hand it to the main thread
 static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lparam)
 {
-	if (code < 0) { // "If code is less than zero, the hook procedure must pass the message to..." blah blah blah read the docs
+	if (code < 0) { // "If code is less than zero, the hook procedure must pass the message to..."
+		return CallNextHookEx(null, code, wparam, lparam);
+	}
+	KBDLLHOOKSTRUCT *kbd = (KBDLLHOOKSTRUCT *)lparam;
+	u32 key = kbd->vkCode & 0xFF;
+	bool down = !(kbd->flags & LLKHF_UP);
+	bool injected = kbd->flags & LLKHF_INJECTED;
+	bool repeat = (HookKeys[key / 8] & (1 << (key % 8))) && down;
+	if (down) HookKeys[key / 8] |= (u8)(1 << (key % 8));
+	else HookKeys[key / 8] &= (u8)~(1 << (key % 8));
+
+	bool isMod = key == Config.hotkeyForApps.mod || key == Config.hotkeyForWindows.mod;
+	// Our own mod keyups (SendModKeysUp, against stuck keys) must not close the switcher
+	if (injected && !down && isMod) {
 		return CallNextHookEx(null, code, wparam, lparam);
 	}
 
-	KBDLLHOOKSTRUCT *kbd = (KBDLLHOOKSTRUCT *)lparam;
-	u32 keyCode = kbd->vkCode;
-	bool keyDown = !(bool)(kbd->flags & LLKHF_UP);
-
-	// As a sledgehammer to avoid stuck mod keys, I send mod keyups.
-	// This kbd hook is then sent that mod keyup which would close the
-	// switcher. But we need to avoid that, so we skip events that are
-	// injected mod keyups.
-	bool injected = (kbd->flags & LLKHF_INJECTED);
-	if (injected && !keyDown && (keyCode == Config.hotkeyForApps.mod || keyCode == Config.hotkeyForWindows.mod)) {
-		Log(L"skip INJECTED INPUT %u %s\n", keyCode, keyDown ? L"down" : L"up");
-		goto passMessage;
-	}
-
-	// Hotkey claimed, switcher still opening (see WM_OPEN_SWITCHER): remember
-	// more presses and the release, so nothing reaches Windows' own Alt-Tab
-	if (PendingOpen) {
-		bool modUp = (keyCode == Config.hotkeyForApps.mod || keyCode == Config.hotkeyForWindows.mod) && !keyDown;
-		bool hotkeyDown = (keyCode == Config.hotkeyForApps.key || keyCode == Config.hotkeyForWindows.key) && keyDown;
-		if (modUp) {
-			PendingRelease = true;
-			goto consumeMessage;
+	WPARAM msg = key | (down ? 0 : HOOK_UP) | (injected ? HOOK_INJECTED : 0);
+	LPARAM gen = 0;
+	bool consume;
+	if (OpenGen == ClosedGen) { // Switcher closed
+		bool shift = IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT) || IsKeyDown(VK_SHIFT);
+		bool apps = key == Config.hotkeyForApps.key && down && IsKeyDown(Config.hotkeyForApps.mod) && Config.hotkeyForApps.enabled;
+		bool windows = key == Config.hotkeyForWindows.key && down && IsKeyDown(Config.hotkeyForWindows.mod) && Config.hotkeyForWindows.enabled;
+		consume = apps || windows;
+		if (consume) {
+			gen = InterlockedIncrement(&OpenGen);
+			msg |= HOOK_ACTIVATE | (apps ? 0 : HOOK_WINDOWS) | (shift ? HOOK_SHIFT : 0) | (repeat ? HOOK_REPEAT : 0);
 		}
-		if (hotkeyDown) {
-			SetKey(keyCode, keyDown);
-			bool shiftHeld = IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT) || IsKeyDown(VK_SHIFT);
-			PendingSteps += shiftHeld ? -1 : 1;
-			goto consumeMessage;
-		}
+	} else if (isMod && !down) { // Letting go of Alt always closes it
+		consume = true;
+		InterlockedExchange(&ClosedGen, OpenGen);
+	} else { // Open: everything is cmdtab's except modifiers (so they don't stick) and Print Screen
+		consume = !(key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL ||
+		            key == VK_MENU    || key == VK_LMENU    || key == VK_RMENU    ||
+		            key == VK_SHIFT   || key == VK_LSHIFT   || key == VK_RSHIFT   ||
+		            key == VK_CAPITAL || key == VK_SNAPSHOT);
 	}
+	PostMessageW(Switcher, WM_HOOK_KEY, msg, gen);
+	return consume ? 1 : CallNextHookEx(null, code, wparam, lparam);
+}
 
+// Main thread: a key the hook thread passed on (WM_HOOK_KEY). Returns whether it was
+// cmdtab's; the hook thread has already decided that, this only does the work.
+static bool HandleKey(u32 keyCode, bool keyDown)
+{
 	// (SelectedWindow == null) means Switcher is not active/visible
-	if (!SelectedWindow && !PendingOpen) {
-
-		bool keyRepeat = SetKey(keyCode, keyDown); // Manually track key repeat
-		bool shiftHeld = IsKeyDown(VK_LSHIFT) || IsKeyDown(VK_RSHIFT) || IsKeyDown(VK_SHIFT);
-
-		// ========================================
-		// Activation
-		// ========================================
-
-		bool hotkeyForApps =
-			keyCode == Config.hotkeyForApps.key && keyDown &&
-			IsKeyDown(Config.hotkeyForApps.mod) &&
-			Config.hotkeyForApps.enabled;
-
-		bool hotkeyForWindows =
-			keyCode == Config.hotkeyForWindows.key && keyDown &&
-			IsKeyDown(Config.hotkeyForWindows.mod) &&
-			Config.hotkeyForWindows.enabled;
-
-		// First Alt-Tab or Alt-Tilde/Backquote: claim it now, open in OpenSwitcher
-		if (hotkeyForApps || hotkeyForWindows) {
-			PendingOpen = true;
-			PendingForWindows = !hotkeyForApps;
-			PendingShift = shiftHeld;
-			PendingRepeat = keyRepeat;
-			PendingSteps = 0;
-			PendingRelease = false;
-			PostMessageW(Switcher, WM_OPEN_SWITCHER, 0, 0);
-			goto consumeMessage;
-		}
-
-	} else if (SelectedWindow) { // (SelectedWindow != null) means switcher is active/visible
+	if (!SelectedWindow) {
+		SetKey(keyCode, keyDown); // Manually track key repeat
+		goto passMessage;
+	} else { // (SelectedWindow != null) means switcher is active/visible
 
 		bool mod1Up = keyCode == Config.hotkeyForApps.mod && !keyDown;
 		bool mod2Up = keyCode == Config.hotkeyForWindows.mod && !keyDown;
@@ -3910,13 +3890,21 @@ static LRESULT CALLBACK KeyboardHookProcedure(int code, WPARAM wparam, LPARAM lp
 	}
 
 	passMessage:
-		//Log(L"passMessage\n");
-		return CallNextHookEx(null, code, wparam, lparam);
+		return false;
 	consumeMessage:
-		// By returning a non-zero value from the hook procedure, the message
-		// is consumed and does not get passed to the target window
-		//Log(L"consumeMessage\n");
-		return 1;
+		return true;
+}
+
+static void OnHookKey(WPARAM msg, LPARAM gen)
+{
+	u32 key = (u32)(msg & 0xFFFF);
+	bool down = !(msg & HOOK_UP);
+	if (msg & HOOK_ACTIVATE) {
+		SetKey(key, down);
+		OpenSwitcher(msg & HOOK_WINDOWS, msg & HOOK_SHIFT, msg & HOOK_REPEAT, (LONG)gen);
+		return;
+	}
+	HandleKey(key, down);
 }
 
 static i64 OnSwitcherCreate(void)
@@ -4059,8 +4047,8 @@ static LRESULT CALLBACK SwitcherWindowProcedure(HWND hwnd, UINT message, WPARAM 
 			return DefWindowProcW(hwnd, message, wparam, lparam);
 		case WM_SLIDE_DONE:
 			return OnSlideDone((u32)wparam);
-		case WM_OPEN_SWITCHER:
-			OpenSwitcher();
+		case WM_HOOK_KEY:
+			OnHookKey(wparam, lparam);
 			return 0;
 		case WM_ACTIVATEAPP:
 			return OnSwitcherFocusChange(wparam != WA_INACTIVE);
