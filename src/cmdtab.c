@@ -345,10 +345,63 @@ static bool IsClaudeAppPath(const u16 *path)
 	return StrStrIW(path, L"\\WindowsApps\\Claude_") && !_wcsicmp(PathFindFileNameW(path), L"claude.exe");
 }
 
+// Browser web apps (Doruk, 2026-12-10): an installed site like Snapchat runs as a window of
+// brave.exe, so grouping by exe path lists it as one more Brave window. The taskbar tells them
+// apart by the window's own Application User Model ID (Brave._crx_<app id>), which matches the
+// app's Start menu shortcut. cmdtab does the same: such a window is grouped under the key
+// "<exe path>|<app id>", and the key gets the shortcut's name and icon (see CachePackagedApp).
+static const PROPERTYKEY WindowAppIdKey = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5}; // PKEY_AppUserModel_ID
+static const IID WindowAppIdIID = {0x886D8EEB, 0x8CF2, 0x4446, {0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99}}; // IID_IPropertyStore
+
+static bool GetWebAppId(handle hwnd, u16 *aumid, int count)
+{
+	// Shell call: only used outside the keyboard hook, see CachePackagedApp
+	IPropertyStore *store = null;
+	if (FAILED(SHGetPropertyStoreForWindow(hwnd, &WindowAppIdIID, (void **)&store))) return false;
+	PROPVARIANT value;
+	PropVariantInit(&value);
+	bool ok = SUCCEEDED(IPropertyStore_GetValue(store, &WindowAppIdKey, &value)) && value.vt == VT_LPWSTR && value.pwszVal
+		&& StrStrIW(value.pwszVal, L"_crx_") // Chromium web apps only (Brave, Chrome, Edge)
+		&& SUCCEEDED(StringCchCopyW(aumid, count, value.pwszVal));
+	PropVariantClear(&value);
+	IPropertyStore_Release(store);
+	return ok;
+}
+
+static struct { handle hwnd; string key; } WebAppWindows[64]; // Filled by CachePackagedApp
+static iz WebAppWindowsCount;
+
+static string *FindWebAppKey(handle hwnd)
+{
+	for (iz i = 0; i < WebAppWindowsCount; i++) {
+		if (WebAppWindows[i].hwnd == hwnd) return &WebAppWindows[i].key;
+	}
+	return null;
+}
+
+static void RememberWebAppWindow(handle hwnd, string *key)
+{
+	string *known = FindWebAppKey(hwnd);
+	if (known) { *known = *key; return; }
+	// Drop closed windows before adding
+	iz kept = 0;
+	for (iz i = 0; i < WebAppWindowsCount; i++) {
+		if (IsWindow(WebAppWindows[i].hwnd)) WebAppWindows[kept++] = WebAppWindows[i];
+	}
+	WebAppWindowsCount = kept;
+	if (WebAppWindowsCount < countof(WebAppWindows)) {
+		WebAppWindows[WebAppWindowsCount].hwnd = hwnd;
+		WebAppWindows[WebAppWindowsCount].key = *key;
+		WebAppWindowsCount++;
+	}
+}
+
 // Exe path used to group a window into an app; the bot window borrows the Claude app's path
 static string GetGroupingExePath(handle hwnd)
 {
 	string path = GetExePath(hwnd);
+	string *web = path.length > 0 ? FindWebAppKey(hwnd) : null;
+	if (web) return *web; // A browser web app gets its own entry, see GetWebAppId
 	if (path.length > 0 && IsClaudeBotWindow(hwnd)) {
 		// Looked up afresh each time (once per Alt+Tab): Claude updates itself into a new
 		// versioned folder, and the old folder can linger, so a cached path goes stale
@@ -522,6 +575,8 @@ static handle GetAppIcon(string *filepath)
 	return icon; // Caller is responsible for calling DestroyIcon
 }
 
+static bool GetAppsFolderInfo(const u16 *aumid, string *name, handle *icon);
+
 static bool GetPackagedAppInfo(handle hwnd, string *name, handle *icon)
 {
 	// Packaged apps (MSIX, like WhatsApp) can run from an exe without a pretty
@@ -542,6 +597,12 @@ static bool GetPackagedAppInfo(handle hwnd, string *name, handle *icon)
 	if (error != ERROR_SUCCESS) {
 		return false; // APPMODEL_ERROR_NO_APPLICATION for unpackaged apps
 	}
+	return GetAppsFolderInfo(aumid, name, icon);
+}
+
+static bool GetAppsFolderInfo(const u16 *aumid, string *name, handle *icon)
+{
+	// Name and icon of the Start menu entry with this Application User Model ID
 	u16 shellpath[MAX_PATH];
 	StringCchPrintfW(shellpath, countof(shellpath), L"shell:AppsFolder\\%s", aumid);
 	PIDLIST_ABSOLUTE pidl = null;
@@ -605,7 +666,29 @@ static void CachePackagedApp(handle hwnd)
 		return;
 	}
 	string path = GetExePath(hwnd);
-	if (path.length <= 0 || FindPackagedApp(&path)) {
+	if (path.length <= 0) {
+		return;
+	}
+	u16 aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH];
+	if (GetWebAppId(hwnd, aumid, countof(aumid))) {
+		// Browser web app: its own key, named after its Start menu shortcut
+		string key = {0};
+		if (FAILED(StringCchPrintfW(key.text, countof(key.text), L"%s|%s", path.text, aumid))) return;
+		key.length = (i16)lstrlenW(key.text);
+		struct packagedapp *known = FindPackagedApp(&key);
+		if (!known && PackagedAppsCount < countof(PackagedApps)) {
+			string name = {0};
+			handle icon = null;
+			if (!GetAppsFolderInfo(aumid, &name, &icon)) return; // No shortcut: leave it under the browser
+			known = &PackagedApps[PackagedAppsCount++];
+			known->path = key;
+			known->name = name;
+			known->icon = icon;
+		}
+		if (known) RememberWebAppWindow(hwnd, &key);
+		return;
+	}
+	if (FindPackagedApp(&path)) {
 		return;
 	}
 	string name = {0};
@@ -1496,7 +1579,10 @@ static void AddToHistory(handle hwnd) {
 		return; // Don't have to print error, since GetExePath already does that
 	}
 	// Check window against user-defined blacklist
-	string filename = StringFileName(&filepath, false);
+	string exepath = filepath;
+	u16 *bar = StrChrW(exepath.text, L'|'); // Web app key, see GetWebAppId
+	if (bar) { *bar = 0; exepath.length = (i16)(bar - exepath.text); }
+	string filename = StringFileName(&exepath, false);
 	string class = GetWindowClass(hwnd);
 	if (WindowIsBlacklisted(&filename, &class)) {
 		Log(L"(blacklisted) ");
