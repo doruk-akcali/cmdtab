@@ -396,7 +396,51 @@ static void RememberWebAppWindow(handle hwnd, string *key)
 	}
 }
 
-// Exe path used to group a window into an app; the bot window borrows the Claude app's path
+// OpenCode and its model server (Doruk, 2026-12-27): the console window of the local Qwen server
+// (C:\AI\qwen-server.cmd) is listed under OpenCode, the way the Telegram bot is under Claude.
+// Without an OpenCode window it stays an ordinary console entry. OpenCode has a red halo.
+static bool IsOpenCodePath(const u16 *path)
+{
+	return !_wcsicmp(PathFindFileNameW(path), L"opencode-desktop.exe");
+}
+
+static bool IsQwenWindow(handle hwnd)
+{
+	u16 class[32] = {0}, title[128] = {0};
+	if (!GetClassNameW(hwnd, class, countof(class)) || _wcsicmp(class, L"ConsoleWindowClass")) return false;
+	GetWindowTextW(hwnd, title, countof(title));
+	return StrStrIW(title, L"Qwen4 model server") != null; // Windows can put "Select" or "Administrator:" in front
+}
+
+static bool IsDyingProcess(ULONG pid);
+
+static BOOL CALLBACK _FindOpenCodePath(HWND hwnd, LPARAM lparam)
+{
+	string *found = (string *)lparam;
+	if (!IsAltTabWindow(hwnd) || GetWindowTextLengthW(hwnd) <= 0) return true;
+	ULONG pid = 0;
+	GetWindowThreadProcessId(hwnd, &pid);
+	if (IsDyingProcess(pid)) return true; // Just quit with Alt-Q
+	string path = GetExePath(hwnd);
+	if (path.length <= 0 || !IsOpenCodePath(path.text)) return true;
+	*found = path;
+	return false; // Stop looking
+}
+
+// A window listed under another app: not what picking the app switches to, reached with Alt-T
+static bool IsCompanionWindow(const u16 *appPath, handle hwnd)
+{
+	return IsClaudeBotWindow(hwnd) || (IsOpenCodePath(appPath) && IsQwenWindow(hwnd));
+}
+
+// Apps that can have a companion window: own halo, and no preview panel
+static bool HasCompanion(const u16 *appPath)
+{
+	return IsClaudeAppPath(appPath) || IsOpenCodePath(appPath);
+}
+
+// Exe path used to group a window into an app; the bot window borrows the Claude app's path, and
+// the Qwen server window borrows OpenCode's
 static string GetGroupingExePath(handle hwnd)
 {
 	string path = GetExePath(hwnd);
@@ -410,6 +454,11 @@ static string GetGroupingExePath(handle hwnd)
 		FindClaudeAppPath();
 		if (ClaudeAppPath.length <= 0) ClaudeAppPath = previous; // Claude not running: keep the last known path
 		if (ClaudeAppPath.length > 0) return ClaudeAppPath;
+	}
+	if (path.length > 0 && IsQwenWindow(hwnd)) {
+		string openCode = {0};
+		EnumWindows(_FindOpenCodePath, (LPARAM)&openCode);
+		if (openCode.length > 0) return openCode;
 	}
 	return path;
 }
@@ -1084,6 +1133,14 @@ static ULONG       DyingPids[4];    // Processes just terminated with Alt-Q: the
 static int         DyingCount;
 static u32         DyingUntil;      // the app list until this time, even if Windows still lists them
 
+static bool IsDyingProcess(ULONG pid)
+{
+	for (int d = 0; d < DyingCount && (i32)(DyingUntil - timeGetTime()) > 0; d++) {
+		if (DyingPids[d] == pid) return true;
+	}
+	return false;
+}
+
 
 //================
 // Initialization
@@ -1202,6 +1259,7 @@ static LRESULT CALLBACK PreviewWindowProcedure(HWND hwnd, UINT message, WPARAM w
 static handle Preview;              // Window-preview panel above the switcher (see "Window previews")
 static const COLORREF MultiGlowColor = RGB(170, 105, 255); // Glow around apps with several windows
 static const COLORREF BotGlowColor = RGB(56, 152, 255); // Blue halo on Claude while its Telegram bot window is open
+static const COLORREF OpenCodeGlowColor = RGB(255, 48, 56); // Red halo on OpenCode
 static const COLORREF SteamGlowColor = RGB(28, 64, 210); // Dark blue halo on Steam games
 
 static void GlassBoxBlur(u32 *src, u32 *dst, i32 w, i32 h, i32 r, bool vertical) // One box pass, clamped edges
@@ -1770,6 +1828,68 @@ static void RemoveProcessWindows(ULONG pid)
 			i--;
 		}
 	}
+}
+
+// ========================================
+// Taskbar pairs (Doruk, 2026-12-27)
+// ========================================
+// Claude + its Telegram bot console, and OpenCode + the Qwen server console, get one taskbar button
+// each: while the app has a window, the console's own button is taken off the taskbar, so one click
+// opens the app instead of a choice of two thumbnails. The console is reached with Alt-T in the
+// switcher. Without an app window the console gets its button back. Repeated from a timer and on
+// activation, because Windows adds the button again when a window is shown or Explorer restarts.
+
+static const CLSID PairTaskbarCLSID = {0x56FDF344, 0xFD6D, 0x11D0, {0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90}}; // CLSID_TaskbarList
+static const IID PairTaskbarIID = {0x56FDF342, 0xFD6D, 0x11D0, {0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90}}; // IID_ITaskbarList
+
+static struct pair { handle consoles[4]; int count; handle app; bool hidden; } TaskbarPairs[2] = {{.hidden = true}, {.hidden = true}}; // 0: Claude, 1: OpenCode. An earlier cmdtab may have been ended before giving the buttons back
+
+static BOOL CALLBACK _FindPairConsoles(HWND hwnd, LPARAM lparam)
+{
+	if (!IsWindowVisible(hwnd)) return true;
+	int i = IsClaudeBotWindow(hwnd) ? 0 : IsQwenWindow(hwnd) ? 1 : -1;
+	if (i >= 0 && TaskbarPairs[i].count < countof(TaskbarPairs[i].consoles)) {
+		TaskbarPairs[i].consoles[TaskbarPairs[i].count++] = hwnd;
+	}
+	return true;
+}
+
+static BOOL CALLBACK _FindPairApp(HWND hwnd, LPARAM lparam)
+{
+	struct pair *pair = (struct pair *)lparam;
+	if (!IsAltTabWindow(hwnd) || GetWindowTextLengthW(hwnd) <= 0) return true;
+	string path = GetExePath(hwnd);
+	if (path.length <= 0) return true;
+	if (pair == &TaskbarPairs[0] ? !IsClaudeAppPath(path.text) : !IsOpenCodePath(path.text)) return true;
+	pair->app = hwnd;
+	return false; // Stop looking
+}
+
+static void SyncTaskbarPairs(bool restore) // restore: give every console its button back (cmdtab is quitting)
+{
+	for (int i = 0; i < countof(TaskbarPairs); i++) TaskbarPairs[i].count = 0;
+	EnumWindows(_FindPairConsoles, 0);
+	ITaskbarList *taskbar = null;
+	for (int i = 0; i < countof(TaskbarPairs); i++) {
+		struct pair *pair = &TaskbarPairs[i];
+		if (!pair->count) { pair->hidden = false; continue; }
+		if (!pair->app || !IsAltTabWindow(pair->app)) { // Looked up again only when the known window is gone
+			pair->app = null;
+			EnumWindows(_FindPairApp, (LPARAM)pair);
+		}
+		bool hide = pair->app && !restore;
+		if (!hide && !pair->hidden) continue;
+		if (!taskbar) {
+			if (FAILED(CoCreateInstance(&PairTaskbarCLSID, null, CLSCTX_INPROC_SERVER, &PairTaskbarIID, (void **)&taskbar))) return;
+			if (FAILED(ITaskbarList_HrInit(taskbar))) { ITaskbarList_Release(taskbar); return; }
+		}
+		for (int c = 0; c < pair->count; c++) {
+			if (hide) ITaskbarList_DeleteTab(taskbar, pair->consoles[c]);
+			else ITaskbarList_AddTab(taskbar, pair->consoles[c]);
+		}
+		pair->hidden = hide;
+	}
+	if (taskbar) ITaskbarList_Release(taskbar);
 }
 
 // ========================================
@@ -2446,10 +2566,11 @@ static void DrawApp(struct app *app, RECT appRect, RECT windowRect)
 	}
 	bool claude = bot || IsClaudeAppPath(app->path.text); // Claude always has a blue halo, a bit stronger than the purple one
 	bool steamGame = !app->groupCount && IsSteamGamePath(app->path.text); // Dark blue halo on Steam games
-	bool glow = GlassBack != null && !app->groupCount && (app->windowsCount > 1 || claude || steamGame);
-	COLORREF glowColor = claude ? BotGlowColor : steamGame ? SteamGlowColor : MultiGlowColor;
-	f32 glowBoost = claude ? 1.4f : steamGame ? 1.5f : 1.0f;
-	claude = claude || steamGame; // Same full-strength halo
+	bool openCode = !app->groupCount && IsOpenCodePath(app->path.text); // Red halo on OpenCode
+	bool glow = GlassBack != null && !app->groupCount && (app->windowsCount > 1 || claude || openCode || steamGame);
+	COLORREF glowColor = claude ? BotGlowColor : openCode ? OpenCodeGlowColor : steamGame ? SteamGlowColor : MultiGlowColor;
+	f32 glowBoost = claude || openCode ? 1.4f : steamGame ? 1.5f : 1.0f;
+	claude = claude || openCode || steamGame; // Same full-strength halo
 	f32 s = DrawingDims.drawScale;
 	RECT glowRect = {appRect.left + (i32)(s * 2), appRect.top + (i32)(s * 2), appRect.right - (i32)(s * 2), appRect.bottom - (i32)(s * 2)};
 	if (isSelected || isMouseover) {
@@ -2476,9 +2597,9 @@ static void DrawApp(struct app *app, RECT appRect, RECT windowRect)
 	if ((isSelected && !hasMouseover) || isMouseover) {
 		// Add window count to app name
 		string title = {0};
-		// The Telegram bot console grouped under Claude shows as "T", not as a window (Doruk, 2026-12-10)
+		// The console grouped under Claude (Telegram bot) or OpenCode (Qwen) shows as "T", not as a window (Doruk, 2026-12-10)
 		u32 bots = 0;
-		for (int w = 0; w < app->windowsCount; w++) bots += IsClaudeBotWindow(app->windows[w]);
+		for (int w = 0; w < app->windowsCount; w++) bots += IsCompanionWindow(app->path.text, app->windows[w]);
 		u32 others = app->windowsCount - bots;
 		if (bots && !app->groupCount && others <= 1) {
 			title.length = swprintf(title.text, countof(title.text), L"%ls (T)", app->title.text);
@@ -2758,19 +2879,19 @@ static void SlideCapture(handle hwnd)
 // Called just before 'target' is activated: put the snapshot on screen where
 // the old window is, then let the timer slide it away
 // Picking Claude goes to the Claude app's own window, never the Telegram bot console grouped
-// under it; Alt+T (KeepSelectedWindow) and Alt+` (which walks windows) are the ways to the bot
+// under it (same for OpenCode and the Qwen server); Alt+T (KeepSelectedWindow) and Alt+` (which walks windows) are the ways to the bot
 static bool KeepSelectedWindow;
-static void ClaudeRedirect(void)
+static void CompanionRedirect(void)
 {
-	if (KeepSelectedWindow || !SelectedApp || SelectedApp->groupCount || !SelectedWindow || !IsClaudeBotWindow(*SelectedWindow)) return;
+	if (KeepSelectedWindow || !SelectedApp || SelectedApp->groupCount || !SelectedWindow || !IsCompanionWindow(SelectedApp->path.text, *SelectedWindow)) return;
 	for (int j = 0; j < SelectedApp->windowsCount; j++) {
-		if (!IsClaudeBotWindow(SelectedApp->windows[j])) { SelectedWindow = &SelectedApp->windows[j]; return; }
+		if (!IsCompanionWindow(SelectedApp->path.text, SelectedApp->windows[j])) { SelectedWindow = &SelectedApp->windows[j]; return; }
 	}
 }
 
 static void SlideBegin(handle target)
 {
-	if (SelectedWindow && target == *SelectedWindow) { ClaudeRedirect(); target = *SelectedWindow; }
+	if (SelectedWindow && target == *SelectedWindow) { CompanionRedirect(); target = *SelectedWindow; }
 	if (!SlideBitmap || SlideAnimating) return;
 	if (GetAppHost(target) == SlideFromWindow || target == SlideFromWindow) {
 		SlideDiscard(); // Same window, nothing to uncover
@@ -3139,7 +3260,7 @@ static void PreviewTick(void)
 		} else if (PreviewDir < 0) {
 			PreviewDir = 1; // Came back while it was closing: open again from where it is
 		}
-	} else if (WantApp && WantApp->windowsCount > 1 && !WantApp->groupCount && settled && Config.groupByApp && !IsClaudeAppPath(WantApp->path.text)) {
+	} else if (WantApp && WantApp->windowsCount > 1 && !WantApp->groupCount && settled && Config.groupByApp && !HasCompanion(WantApp->path.text)) {
 		PreviewOpen(WantApp);
 	}
 	if (!PreviewApp) return;
@@ -3466,7 +3587,7 @@ static void ShowSelectedWindow(void)
 	RedrawSwitcher();
 	///*dbg*/Print(L"RedrawSwitcher %llims elapsed\n", FinishMeasuring(start));
 	ReceiveLastInputEvent();
-	ClaudeRedirect();
+	CompanionRedirect();
 	if (SelectedApp && SelectedApp->groupCount && !KeepSelectedWindow) {
 		// Snap group: bring the other snapped windows up first, then the chosen one on top
 		for (iz k = SelectedApp->windowsCount - 1; k >= 0; k--) {
@@ -3676,7 +3797,7 @@ static bool HandleKey(u32 keyCode, bool keyDown)
 						PreviewSetSel((int)((PreviewSel + (back ? PreviewCount - 1 : 1)) % PreviewCount));
 						handled = true;
 					}
-				} else if (upDown && SelectedApp && SelectedApp->windowsCount > 1 && Config.groupByApp && Config.showSwitcherForApps && !SelectedApp->groupCount && !IsClaudeAppPath(SelectedApp->path.text)) {
+				} else if (upDown && SelectedApp && SelectedApp->windowsCount > 1 && Config.groupByApp && Config.showSwitcherForApps && !SelectedApp->groupCount && !HasCompanion(SelectedApp->path.text)) {
 					PreviewOpenNow();
 					handled = true;
 				}
@@ -3761,11 +3882,12 @@ static bool HandleKey(u32 keyCode, bool keyDown)
 				goto consumeMessage;
 			}
 
-			// Alt-T on Claude (selected, or under the mouse) - switch to the Claude Telegram bot window
+			// Alt-T on Claude (selected, or under the mouse) - switch to the Claude Telegram bot window;
+			// on OpenCode - to the Qwen server window
 			if (keyTDown) {
 				struct app *app = MouseApp ? MouseApp : SelectedApp;
 				for (int j = 0; app && j < app->windowsCount; j++) {
-					if (IsClaudeBotWindow(app->windows[j])) {
+					if (IsCompanionWindow(app->path.text, app->windows[j])) {
 						SelectedApp = app;
 						SelectedWindow = &app->windows[j];
 						KeepSelectedWindow = true;
@@ -3849,12 +3971,12 @@ static bool HandleKey(u32 keyCode, bool keyDown)
 				int index = (int)(SelectedApp - Apps);
 				string path = SelectedApp->path;
 				f32 scale = DockScale(index);
-				// Quit the Claude app itself, not the Telegram bot console grouped under it
+				// Quit the app itself (Claude, OpenCode), not the console grouped under it
 				handle target = *SelectedWindow;
-				for (int j = 0; IsClaudeBotWindow(target) && j < SelectedApp->windowsCount; j++) {
+				for (int j = 0; IsCompanionWindow(path.text, target) && j < SelectedApp->windowsCount; j++) {
 					target = SelectedApp->windows[j];
 				}
-				if (IsClaudeBotWindow(target)) target = *SelectedWindow; // Only the bot is listed
+				if (IsCompanionWindow(path.text, target)) target = *SelectedWindow; // Only the console is listed
 				ULONG pid = 0;
 				GetWindowThreadProcessId(target, &pid);
 				// A browser web app (Snapchat) shares the browser's process: close just its
@@ -3903,6 +4025,7 @@ static bool HandleKey(u32 keyCode, bool keyDown)
 			}
 			// Alt-W or Alt-Delete - close selected window
 			if (keyWDown || deleteDown) {
+				CompanionRedirect(); // Not the console grouped under Claude or OpenCode
 				CloseWindowX(*SelectedWindow);
 				PreviewReset();
 				UpdateApps();
@@ -4150,7 +4273,7 @@ static LRESULT CALLBACK SwitcherWindowProcedure(HWND hwnd, UINT message, WPARAM 
 		case WM_TIMER:
 			if (wparam == DOCK_TIMER_ID) return OnSwitcherTimer();
 			if (wparam == PREVIEW_TIMER_ID) { PreviewTick(); return 0; }
-			if (wparam == PACKAGED_TIMER_ID) { CachePackagedApps(); return 0; }
+			if (wparam == PACKAGED_TIMER_ID) { CachePackagedApps(); SyncTaskbarPairs(false); return 0; }
 			return DefWindowProcW(hwnd, message, wparam, lparam);
 		case WM_SLIDE_DONE:
 			return OnSlideDone((u32)wparam);
@@ -4177,6 +4300,7 @@ static LRESULT CALLBACK SwitcherWindowProcedure(HWND hwnd, UINT message, WPARAM 
 		case WM_CLOSE:
 			return OnSwitcherClose();
 		case WM_DESTROY:
+			SyncTaskbarPairs(true);
 			PostQuitMessage(0); // Ends the message loop in RunCmdTab
 			return 0;
 		default:
@@ -4191,6 +4315,7 @@ static VOID CALLBACK EventHookProcedure(HWINEVENTHOOK hook, ULONG event, HWND hw
 			Log(L"FOREGROUND WINDOW EVENT\n");
 			OnShellWindowActivated(hwnd);
 			CachePackagedApp(hwnd); // Catch packaged apps started after cmdtab
+			if (IsClaudeBotWindow(hwnd) || IsQwenWindow(hwnd)) SyncTaskbarPairs(false);
 			break;
 		case EVENT_OBJECT_UNCLOAKED:
 			Log(L"UNCLOAKED WINDOW EVENT\n");
