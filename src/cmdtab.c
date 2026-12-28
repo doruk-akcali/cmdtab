@@ -3971,7 +3971,7 @@ static bool HandleKey(u32 keyCode, bool keyDown)
 				int index = (int)(SelectedApp - Apps);
 				string path = SelectedApp->path;
 				f32 scale = DockScale(index);
-				// Quit the app itself (Claude, OpenCode), not the console grouped under it
+				// Quit the app itself (Claude, OpenCode), not the console grouped under it (Qwen: closed below)
 				handle target = *SelectedWindow;
 				for (int j = 0; IsCompanionWindow(path.text, target) && j < SelectedApp->windowsCount; j++) {
 					target = SelectedApp->windows[j];
@@ -3991,6 +3991,17 @@ static bool HandleKey(u32 keyCode, bool keyDown)
 				} else if (!TerminateWindowProcess(target)) {
 					goto consumeMessage; // e.g. access denied: leave the switcher as it is
 				}
+				if (!webApp) {
+					// OpenCode takes its Qwen server along: closing the console ends the server and frees
+					// its memory (Doruk, 2026-12-28). Claude's Telegram bot keeps running.
+					ClosingCount = 0;
+					for (int j = 0; IsOpenCodePath(path.text) && j < SelectedApp->windowsCount; j++) {
+						handle console = SelectedApp->windows[j];
+						if (!IsQwenWindow(console) || ClosingCount >= countof(ClosingWindows)) continue;
+						CloseWindowX(console);
+						ClosingWindows[ClosingCount++] = console;
+					}
+				}
 				handle icon = CopyIcon(SelectedApp->icon); // Before UpdateApps may reuse the slot
 				PreviewReset(); // The app list changes under it
 				// Leave the dying process out even while Windows still lists its windows,
@@ -3998,7 +4009,6 @@ static bool HandleKey(u32 keyCode, bool keyDown)
 				if (!webApp) {
 					DyingPids[0] = pid;
 					DyingCount = 1;
-					ClosingCount = 0;
 				} else {
 					DyingCount = 0;
 				}
