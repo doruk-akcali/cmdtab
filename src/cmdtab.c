@@ -3857,16 +3857,29 @@ static bool HandleKey(u32 keyCode, bool keyDown)
 				if (IsClaudeBotWindow(target)) target = *SelectedWindow; // Only the bot is listed
 				ULONG pid = 0;
 				GetWindowThreadProcessId(target, &pid);
-				if (!TerminateWindowProcess(target)) {
+				// A browser web app (Snapchat) shares the browser's process: close just its
+				// windows, like their X buttons, so the browser stays open (Doruk, 2026-12-10)
+				bool webApp = StrChrW(path.text, L'|') != null; // Web app key, see GetWebAppId
+				if (webApp) {
+					ClosingCount = 0;
+					for (int j = 0; j < SelectedApp->windowsCount; j++) {
+						CloseWindowX(SelectedApp->windows[j]);
+						if (ClosingCount < countof(ClosingWindows)) ClosingWindows[ClosingCount++] = SelectedApp->windows[j];
+					}
+				} else if (!TerminateWindowProcess(target)) {
 					goto consumeMessage; // e.g. access denied: leave the switcher as it is
 				}
 				handle icon = CopyIcon(SelectedApp->icon); // Before UpdateApps may reuse the slot
 				PreviewReset(); // The app list changes under it
 				// Leave the dying process out even while Windows still lists its windows,
 				// so the app disappears now instead of lingering (and briefly magnifying)
-				DyingPids[0] = pid;
-				DyingCount = 1;
-				ClosingCount = 0;
+				if (!webApp) {
+					DyingPids[0] = pid;
+					DyingCount = 1;
+					ClosingCount = 0;
+				} else {
+					DyingCount = 0;
+				}
 				DyingUntil = timeGetTime() + 1000;
 				UpdateApps();
 				if (AppsCount == 0) {
