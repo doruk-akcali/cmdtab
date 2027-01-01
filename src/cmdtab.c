@@ -2476,7 +2476,15 @@ static void DrawApp(struct app *app, RECT appRect, RECT windowRect)
 	if ((isSelected && !hasMouseover) || isMouseover) {
 		// Add window count to app name
 		string title = {0};
-		if (app->windowsCount > 1 && !app->groupCount) {
+		// The Telegram bot console grouped under Claude shows as "T", not as a window (Doruk, 2026-12-10)
+		u32 bots = 0;
+		for (int w = 0; w < app->windowsCount; w++) bots += IsClaudeBotWindow(app->windows[w]);
+		u32 others = app->windowsCount - bots;
+		if (bots && !app->groupCount && others <= 1) {
+			title.length = swprintf(title.text, countof(title.text), L"%ls (T)", app->title.text);
+		} else if (bots && !app->groupCount) {
+			title.length = swprintf(title.text, countof(title.text), L"%ls (%u + T)", app->title.text, others);
+		} else if (app->windowsCount > 1 && !app->groupCount) {
 			title.length = swprintf(title.text, countof(title.text), L"%ls (%u)", app->title.text, app->windowsCount);
 		} else {
 			title.length = swprintf(title.text, countof(title.text), L"%ls", app->title.text);
